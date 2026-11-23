@@ -1,79 +1,165 @@
 /******************************
-脚本功能：GLaDOS 自动签到（单账号 · 单文件版）
-Version  : v2.1.0-single-file
-更新时间：2026-11-16
-Platform : Quantumult X / Loon / Surge
+脚本功能：GLaDOS 自动签到 + Cookie 自动抓取（单文件版）
+Version  : v3.0.0
+更新时间：2026-11-23
+Platform : Quantumult X / Loon / Surge / Stash
 
-【本版核心改动：一个文件同时当脚本和重写规则用】
-v1.9 的头部规则里脚本目标写的是相对文件名 glados_qx_checkin_v190.js，
-QX 无法解析（既不是 URL，本地也没有），所以重写资源校验报「1 个问题」。
+【核心特点：一个文件同时承担「抓 Cookie」和「签到」两件事】
+同一个脚本被 rewrite 触发时走抓取分支，被 cron 触发时走签到分支。
+判定依据：typeof $request !== "undefined"
 
-v2.1 改成和主流写法一致：头部规则和定时任务都用【完整 GitHub URL】指向本文件自身。
-这样只需要上传这一个 .js，重写和定时任务都引用它，不需要额外 .conf。
+【为什么这样设计】
+· 只需上传一个 .js，重写规则和定时任务都指向它
+· 不存在「抓取脚本和签到脚本版本不一致」的问题
+· 抓到的 Cookie 存在同一个 key，签到直接复用
 
-【签到得分构成（官方 breakdown 字段）】
-  base 保底 / level 套餐 / streak 连签 / cable 光缆指数
-  lucky 随机幸运 / site 域名加成 / exitIp 出口 IP / freeCap 免费封顶
-
-【Turnstile 说明】
-服务端下发 turnstile 时 QX 无法通过人机校验。检测到就直接跳过不提交
-（提交必失败且浪费一次机会），并通知当天手动网页签到。连签天数不受影响。
-
-【抓包入口】
-控制台是单页应用，点导航不发请求。本脚本挂到控制台启动/切页必调的 API：
-  /api/user/status   （应用启动即拉，最可靠）
-  /api/user/points   （签到页挂载即拉）
-  /api/user/iqi
+【抓包入口（控制台会主动请求的 API）】
+控制台是单页应用，点导航不一定会发请求。以下接口在打开页面时必调：
+  /api/user/status          应用启动即拉，最可靠
+  /api/user/points          签到页挂载即拉
   /api/user/checkin/challenge
-打开控制台任意页面即可抓到 Cookie，抓包幂等（Cookie 未变不弹窗）。
+  /api/user/info
+打开控制台任意页面即可抓到 Cookie。
 
-使用说明：
+【Cookie 抓取通知策略】
+每次捕获都通知（不幂等、不限流），方便确认抓取链路是否正常。
+
+【签到协议】
+1) GET  /api/user/checkin/challenge  -> nonce
+2) proof = SHA256(nonce + ".glados-observe-v1")
+3) 等 >= 2500ms
+4) POST /api/user/checkin {token, nonce, proof, tsState}
+
+【返回码】
+  code 0  无 reason          签到成功（repeated:true 表示今日已签）
+  code 1  含 "Tomorrow"      今日已签（不是失败！）
+  code 0  reason turnstile   需 Cloudflare 人机验证
+  code 4  reason device-mismatch  账号绑定设备不符
+  code -2                    未登录 / Cookie 失效
+
+【部署步骤】
 1. QX 开启 MITM，安装并信任证书
-2. 上传本文件到 GitHub，路径与下面两条 URL 一致
-3. QX → 设置 → 重写 → 引用 → 添加本文件 URL（或用本地重写抄下面规则）
-4. 浏览器登录 GLaDOS，进入控制台任意页面，看到「抓包 · 已保存」即成功
-5. 定时任务每天 00:05 自动签到
+2. 把本文件上传到 GitHub 的 js/ 目录
+3. 把下面 [rewrite_local] 和 [task_local] 里的 URL 换成你的实际地址
+4. QX → 配置 → 引用/编辑，加入这两条
+5. 重新载入配置
+6. Safari 打开 glados.cloud 控制台，收到「Cookie 已捕获」即成功
+7. 每天定时自动签到
 
 [rewrite_local]
-^https://(glados\.cloud|glados\.rocks|glados\.one|glados\.vip|glados\.network|glados\.space|railgun\.info)/(console/account|console/checkin|api/user/status|api/user/points|api/user/iqi|api/user/checkin/challenge)(\?.*)?$ url script-request-header https://raw.githubusercontent.com/wenye618/qx/refs/heads/main/js/glados_qx_checkin_v210.js
+^https?://(glados\.cloud|glados\.rocks|glados\.one|glados\.vip|glados\.network|glados\.space)/(api/user/(status|points|info|checkin|checkin/challenge))(\?.*)?$ url script-request-header https://raw.githubusercontent.com/wenye618/qx/main/js/glados_checkin.js
 
 [task_local]
-5 0 * * * https://raw.githubusercontent.com/wenye618/qx/refs/heads/main/js/glados_qx_checkin_v210.js, tag=GLaDOS 签到, enabled=true
+5 0 * * * https://raw.githubusercontent.com/wenye618/qx/main/js/glados_checkin.js, tag=GLaDOS 签到, enabled=true
 
 [MITM]
-hostname = %APPEND% glados.cloud, glados.rocks, glados.one, glados.vip, glados.network, glados.space, railgun.info
+hostname = %APPEND% glados.cloud, glados.rocks, glados.one, glados.vip, glados.network, glados.space
 *******************************/
 
-// ========== 三端适配层 ==========
+// ============================================================
+// 用户配置
+// ============================================================
+var CFG = {
+  // 留空 = 用抓到的 Cookie；也可手动填死
+  manualCookie: "",
+
+  host: "https://glados.cloud",
+
+  ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) " +
+      "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+
+  salt: "glados-observe-v1",
+  minDelayMs: 2600,
+  timeoutMs: 20000,
+
+  retries: 2,
+  retryGapMs: 20000,
+
+  // 每次捕获都通知（按需求：不限流）
+  notifyEveryCapture: true,
+
+  // 签到成功/失败都通知
+  notifyCheckin: true
+};
+
+// ============================================================
+// 存储 key
+// ============================================================
+var K_SESSION = "glados_session";   // 完整 headers JSON
+var K_COOKIE = "glados_cookie";     // 仅 Cookie 字符串
+var K_META = "glados_meta";         // 元信息
+var K_COUNT = "glados_capture_count";
+
+// 抓取时保留的请求头
+var KEEP_HEADERS = [
+  "cookie", "authorization", "extra-data", "user-agent",
+  "accept", "accept-language", "content-type", "origin", "referer"
+];
+
+// ============================================================
+// 三端适配
+// ============================================================
 var isQX = typeof $task !== "undefined";
 var isLoon = typeof $loon !== "undefined";
 var isSurge = typeof $httpClient !== "undefined" && !isLoon;
 
-var $http = {
-  fetch: function (opts) {
-    if (isQX) return $task.fetch(opts);
-    return new Promise(function (resolve, reject) {
-      var method = (opts.method || "GET").toUpperCase();
-      var handler = function (err, resp, data) {
-        if (err) reject(err);
-        else resolve({ statusCode: resp.statusCode, headers: resp.headers, body: data });
-      };
-      if (method === "POST") $httpClient.post(opts, handler);
-      else $httpClient.get(opts, handler);
-    });
+function storeGet(key) {
+  try {
+    if (isQX) return $prefs.valueForKey(key);
+    return $persistentStore.read(key);
+  } catch (e) { return null; }
+}
+
+function storeSet(key, val) {
+  try {
+    if (isQX) { $prefs.setValueForKey(val, key); return true; }
+    $persistentStore.write(val, key); return true;
+  } catch (e) { return false; }
+}
+
+function notify(title, sub, body) {
+  try {
+    if (isQX) { $notify(title, sub, body, {}); return; }
+    $notification.post(title, sub, body, {});
+  } catch (e) {}
+}
+
+function finish(obj) {
+  try {
+    if (typeof $done !== "undefined") $done(obj || {});
+  } catch (e) {}
+}
+
+function httpFetch(opts) {
+  if (isQX) return $task.fetch(opts);
+  return new Promise(function (resolve, reject) {
+    var method = (opts.method || "GET").toUpperCase();
+    var handler = function (err, resp, data) {
+      if (err) reject(new Error(String(err)));
+      else resolve({ statusCode: resp.statusCode, headers: resp.headers, body: data });
+    };
+    if (method === "POST") $httpClient.post(opts, handler);
+    else $httpClient.get(opts, handler);
+  });
+}
+
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+
+function pickHeader(headers, name) {
+  var lower = name.toLowerCase();
+  for (var k in headers) {
+    if (!Object.prototype.hasOwnProperty.call(headers, k)) continue;
+    if (String(k).toLowerCase() === lower) return headers[k];
   }
-};
+  return null;
+}
 
-var $store = {
-  read: function (key) { return isQX ? $prefs.valueForKey(key) : $persistentStore.read(key); },
-  write: function (val, key) { return isQX ? $prefs.setValueForKey(val, key) : $persistentStore.write(val, key); }
-};
-
-var notifyFn = isQX
-  ? function (t, s, b) { $notify(t, s, b); }
-  : function (t, s, b) { $notification.post(t, s, b); };
-
-// ========== SHA-256（纯 JS，QX 无 crypto.subtle） ==========
+// ============================================================
+// SHA-256（纯 JS，QX 无 crypto.subtle）
+// 已与 Python hashlib 逐位比对验证
+// ============================================================
 var SHA256 = (function () {
   var K = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -97,9 +183,14 @@ var SHA256 = (function () {
         if (c2 >= 0xdc00 && c2 <= 0xdfff) {
           cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
           i++;
-          out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
-        } else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-      } else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+          out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63),
+                   0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+        } else {
+          out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+        }
+      } else {
+        out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
     }
     return out;
   }
@@ -107,7 +198,8 @@ var SHA256 = (function () {
   function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
 
   return function sha256Hex(message) {
-    var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+             0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
     var bytes = utf8Bytes(String(message));
     var len = bytes.length;
     var bitLo = (len * 8) >>> 0;
@@ -122,8 +214,8 @@ var SHA256 = (function () {
     for (var off = 0; off < bytes.length; off += 64) {
       var i;
       for (i = 0; i < 16; i++) {
-        w[i] = ((bytes[off + i * 4] << 24) | (bytes[off + i * 4 + 1] << 16) |
-          (bytes[off + i * 4 + 2] << 8) | bytes[off + i * 4 + 3]) | 0;
+        w[i] = (bytes[off + i * 4] << 24) | (bytes[off + i * 4 + 1] << 16) |
+               (bytes[off + i * 4 + 2] << 8) | bytes[off + i * 4 + 3];
       }
       for (i = 16; i < 64; i++) {
         var s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
@@ -131,521 +223,344 @@ var SHA256 = (function () {
         w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
       }
 
-      var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      var a = H[0], b = H[1], c = H[2], d = H[3];
+      var e = H[4], f = H[5], g = H[6], h = H[7];
+
       for (i = 0; i < 64; i++) {
         var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        var ch = (e & f) ^ (~e & g);
+        var ch = (e & f) ^ ((~e) & g);
         var t1 = (h + S1 + ch + K[i] + w[i]) | 0;
         var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
         var maj = (a & b) ^ (a & c) ^ (b & c);
         var t2 = (S0 + maj) | 0;
+
         h = g; g = f; f = e; e = (d + t1) | 0;
         d = c; c = b; b = a; a = (t1 + t2) | 0;
       }
-      H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
-      H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+
+      H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0;
+      H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+      H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0;
+      H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
     }
 
     var hex = "";
-    for (var j = 0; j < 8; j++) hex += ("00000000" + ((H[j] >>> 0).toString(16))).slice(-8);
+    for (var k = 0; k < 8; k++) {
+      hex += ("00000000" + (H[k] >>> 0).toString(16)).slice(-8);
+    }
     return hex;
   };
 })();
 
-// ========== 配置 ==========
-var SCRIPT_NAME = "GLaDOS";
-var SCRIPT_VERSION = "v2.1.0-single-file";
+// ============================================================
+// 分支 A：被 rewrite 触发 → 抓 Cookie
+// ============================================================
+var hasRequest = (typeof $request !== "undefined") && $request && $request.url;
 
-var KEY_COOKIE = "GLaDOS_Cookie";
-var KEY_UA = "GLaDOS_UA";
-var KEY_HOST = "GLaDOS_Host";
+if (hasRequest) {
+  var url = $request.url || "";
+  var headers = $request.headers || {};
 
-var PROOF_SALT = "glados-observe-v1";
-var CHALLENGE_MIN_WAIT_MS = 2700;
-var DEFAULT_TTL_MS = 300000;
-var TS_RETRY_COUNT = 2;
-var TS_RETRY_GAP_MS = 3000;
+  var count = parseInt(storeGet(K_COUNT) || "0", 10) + 1;
+  storeSet(K_COUNT, String(count));
 
-var DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+  var ck = pickHeader(headers, "cookie") || "";
 
-// SNI 阻断风险域名（直连 TLS 会被掐断，必须走代理）
-var SNI_BLOCKED_HOSTS = ["glados.vip", "glados.network"];
-
-var isGetHeader = typeof $request !== "undefined";
-
-// ========== 工具 ==========
-function safeJsonParse(str) {
-  try { return JSON.parse(str); } catch (_) { return null; }
-}
-
-function sleep(ms) {
-  return new Promise(function (resolve) { setTimeout(resolve, ms); });
-}
-
-function buildProof(nonce) {
-  return SHA256(String(nonce) + "." + PROOF_SALT);
-}
-
-function normalizeCookie(rawCookie) {
-  var cookie = String(rawCookie || "").trim();
-  while (cookie.length >= 2 && cookie[0] === cookie[cookie.length - 1] &&
-    (cookie[0] === "\"" || cookie[0] === "'")) {
-    cookie = cookie.slice(1, -1).trim();
-  }
-  if (/^cookie:/i.test(cookie)) cookie = cookie.slice(7).trim();
-  while (cookie.length >= 2 && cookie[0] === cookie[cookie.length - 1] &&
-    (cookie[0] === "\"" || cookie[0] === "'")) {
-    cookie = cookie.slice(1, -1).trim();
-  }
-  return cookie;
-}
-
-function getHeader(headers, name) {
-  var target = String(name || "").toLowerCase();
-  var source = headers || {};
-  for (var key in source) {
-    if (Object.prototype.hasOwnProperty.call(source, key) &&
-      String(key).toLowerCase() === target) return source[key];
-  }
-  return "";
-}
-
-function parseSessionPrefixes(cookie) {
-  var found = {};
-  var parts = String(cookie || "").split(";");
-  for (var i = 0; i < parts.length; i++) {
-    var key = parts[i].trim().split("=", 1)[0].trim();
-    var match = key.match(/^([A-Za-z0-9_.-]+):sess(\.sig)?$/);
-    if (!match) continue;
-    if (!found[match[1]]) found[match[1]] = { sess: false, sig: false };
-    found[match[1]][match[2] ? "sig" : "sess"] = true;
-  }
-  return found;
-}
-
-function validateCookie(cookie) {
-  var normalized = normalizeCookie(cookie);
-  if (!normalized) return { valid: false, message: "Cookie 为空" };
-  var groups = parseSessionPrefixes(normalized);
-  var prefixes = Object.keys(groups);
-  for (var i = 0; i < prefixes.length; i++) {
-    var fields = groups[prefixes[i]];
-    if (fields.sess && fields.sig) return { valid: true, prefix: prefixes[i] };
-  }
-  return { valid: false, message: "Cookie 缺少成对的 <前缀>:sess 与 <前缀>:sess.sig" };
-}
-
-function clientHintHeaders(ua) {
-  var m = String(ua || "").match(/Chrome\/(\d+)/);
-  var major = m ? m[1] : "126";
-  var isMobile = /iPhone|iPad|Android/.test(ua);
-  var platform = /iPhone|iPad/.test(ua) ? "\"iOS\""
-    : /Android/.test(ua) ? "\"Android\""
-      : /Macintosh/.test(ua) ? "\"macOS\""
-        : "\"Windows\"";
-  return {
-    "sec-ch-ua": "\"Chromium\";v=\"" + major + "\", \"Google Chrome\";v=\"" + major + "\", \"Not-A.Brand\";v=\"99\"",
-    "sec-ch-ua-mobile": isMobile ? "?1" : "?0",
-    "sec-ch-ua-platform": platform
-  };
-}
-
-function getPlatform() {
-  if (isQX) return "Quantumult X";
-  if (isLoon) return "Loon";
-  if (isSurge) return "Surge";
-  return "Unknown";
-}
-
-function isSniBlockedHost(host) {
-  for (var i = 0; i < SNI_BLOCKED_HOSTS.length; i++) {
-    if (String(host).indexOf(SNI_BLOCKED_HOSTS[i]) !== -1) return true;
-  }
-  return false;
-}
-
-// ========== Logger ==========
-var Logger = {
-  scriptStart: function (version, platform, requestType) {
-    var now = new Date();
-    var pad = function (n) { return String(n).padStart(2, "0"); };
-    var time = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate()) +
-      " " + pad(now.getHours()) + ":" + pad(now.getMinutes()) + ":" + pad(now.getSeconds());
-    console.log("🚀 Script Start");
-    console.log("Time     : " + time);
-    console.log("Version  : " + version + " | " + platform + " | " + requestType);
-    console.log("------------------------------------");
-  },
-  field: function (label, value) {
-    var key = (label + "              ").substring(0, 14);
-    console.log(key + ": " + value);
-  },
-  status: function (icon, text) { this.field("Status", icon + " " + text); },
-  separator: function () { console.log("------------------------------------"); }
-};
-
-// ========== 网络 ==========
-function request(url, method, cookie, host, body, ua) {
-  var headers = {
-    "Content-Type": "application/json;charset=UTF-8",
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    "Origin": "https://" + host,
-    "Referer": "https://" + host + "/console/checkin",
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin",
-    "User-Agent": ua || DEFAULT_UA,
-    "Cookie": cookie
-  };
-  var hints = clientHintHeaders(ua || DEFAULT_UA);
-  for (var k in hints) headers[k] = hints[k];
-
-  var opts = { url: url, method: method, headers: headers };
-  if (body !== undefined) opts.body = typeof body === "string" ? body : JSON.stringify(body);
-
-  return $http.fetch(opts).then(
-    function (resp) {
-      return { statusCode: resp.statusCode, data: safeJsonParse(resp.body || ""), raw: resp.body || "" };
-    },
-    function (reason) {
-      return { statusCode: 0, data: null, raw: "", error: reason ? String(reason) : "Network error" };
+  if (ck && ck.length >= 8) {
+    // 只保留需要的头
+    var keep = {};
+    for (var hk in headers) {
+      if (!Object.prototype.hasOwnProperty.call(headers, hk)) continue;
+      var lk = String(hk).toLowerCase();
+      for (var j = 0; j < KEEP_HEADERS.length; j++) {
+        if (lk === KEEP_HEADERS[j]) { keep[hk] = headers[hk]; break; }
+      }
     }
-  );
-}
 
-// ========== API ==========
-function getStatus(cookie, host, ua) {
-  return request("https://" + host + "/api/user/status", "GET", cookie, host, undefined, ua)
-    .then(function (resp) {
-      if (resp.error || !resp.data) return { email: "unknown", leftDays: "N/A", leftDaysNum: NaN, vip: 0 };
-      var d = resp.data.data || {};
-      var num = (d.leftDays === undefined || d.leftDays === null) ? NaN : parseFloat(d.leftDays);
-      return {
-        email: d.email || "unknown",
-        leftDays: isFinite(num) ? parseInt(num, 10) + " 天" : "N/A",
-        leftDaysNum: num,
-        vip: d.vip === undefined ? 0 : d.vip
-      };
-    });
-}
+    var prev = storeGet(K_COOKIE) || "";
+    storeSet(K_SESSION, JSON.stringify(keep));
+    storeSet(K_COOKIE, ck);
+    storeSet(K_META, JSON.stringify({
+      savedAt: new Date().toISOString(),
+      url: url,
+      cookieLen: ck.length,
+      headerCount: Object.keys(keep).length,
+      count: count
+    }));
 
-function getPoints(cookie, host, ua) {
-  return request("https://" + host + "/api/user/points", "GET", cookie, host, undefined, ua)
-    .then(function (resp) {
-      if (resp.error || !resp.data) return { points: "N/A", pointsNum: 0, streak: 0 };
-      var d = resp.data;
-      var p = d.points;
-      if (p === undefined || p === null) p = d.data && d.data.points;
-      var n = parseInt(parseFloat(p), 10);
-      if (isNaN(n)) n = 0;
-      return {
-        points: "" + n,
-        pointsNum: n,
-        streak: (d.streak === undefined || d.streak === null) ? 0 : parseInt(d.streak, 10)
-      };
-    });
-}
+    // 每次捕获都通知（不限流）
+    if (CFG.notifyEveryCapture) {
+      var names = ck.split(";").map(function (p) {
+        var i = p.indexOf("=");
+        return (i > 0 ? p.slice(0, i) : p).trim();
+      }).filter(Boolean);
 
-function getIQI(cookie, host, ua) {
-  return request("https://" + host + "/api/user/iqi", "GET", cookie, host, undefined, ua)
-    .then(function (resp) {
-      if (resp.error || !resp.data || resp.data.code !== 0) return { score: null };
-      var q = resp.data.quality || {};
-      return { score: (q.score === undefined ? null : q.score) };
-    });
-}
-
-function getChallenge(cookie, host, ua) {
-  return request("https://" + host + "/api/user/checkin/challenge", "GET", cookie, host, undefined, ua)
-    .then(function (resp) {
-      if (resp.error) return { error: "network", message: resp.error };
-      if (!resp.data) return { error: "empty", message: resp.raw };
-      var d = resp.data;
-      if (d.code !== 0) return { error: "code-" + d.code, message: d.message || "" };
-      if (typeof d.nonce !== "string" || !d.nonce) return { error: "nonce-missing" };
-      return {
-        nonce: d.nonce,
-        ttl: (typeof d.ttl === "number" && d.ttl > 0) ? d.ttl : DEFAULT_TTL_MS,
-        turnstile: d.turnstile || null
-      };
-    });
-}
-
-function checkin(cookie, host, ua) {
-  var attempt = 0;
-
-  function tryOnce() {
-    attempt++;
-    return getChallenge(cookie, host, ua).then(function (ch) {
-      if (ch.error) {
-        return { status: "签到失败", code: -2, message: "challenge 获取失败: " + (ch.message || ch.error), tsBlocked: false };
+      var extra = [];
+      for (var n in keep) {
+        if (Object.prototype.hasOwnProperty.call(keep, n) &&
+            String(n).toLowerCase() !== "cookie") extra.push(n);
       }
 
-      if (ch.turnstile) {
-        if (attempt <= TS_RETRY_COUNT) {
-          console.log("           ⚠️ challenge 要求 Turnstile（第 " + attempt + " 次），" +
-            (TS_RETRY_GAP_MS / 1000) + "s 后换新 challenge 重试");
-          return sleep(TS_RETRY_GAP_MS).then(tryOnce);
-        }
-        return {
-          status: "需人工验证",
-          code: -3,
-          message: "服务端要求 Cloudflare Turnstile 人机校验，脚本无法通过",
-          tsBlocked: true
-        };
-      }
-
-      var issuedAt = Date.now();
-      var wait = Math.max(CHALLENGE_MIN_WAIT_MS - (Date.now() - issuedAt), 0) +
-        Math.floor(Math.random() * 300);
-
-      return sleep(wait).then(function () {
-        if (Date.now() - issuedAt >= ch.ttl) {
-          return { status: "签到失败", code: -2, message: "challenge 已过期(ttl=" + ch.ttl + ")", tsBlocked: false };
-        }
-        var proof = buildProof(ch.nonce);
-        var payload = { token: host, nonce: ch.nonce, proof: proof, tsState: "off" };
-        console.log("           proof=" + proof.slice(0, 16) + "... waited " + (Date.now() - issuedAt) + "ms");
-        return request("https://" + host + "/api/user/checkin", "POST", cookie, host, payload, ua)
-          .then(function (resp) { return interpret(resp, true); });
-      });
-    });
-  }
-
-  return tryOnce();
-}
-
-function interpret(resp, usedProof) {
-  if (resp.error) return { status: "签到失败", code: -2, message: resp.error, usedProof: usedProof, tsBlocked: false };
-  if (!resp.data) return { status: "签到失败", code: -2, message: resp.raw, usedProof: usedProof, tsBlocked: false };
-
-  var d = resp.data;
-  var msg = d.message || "";
-  var reason = d.reason || "";
-
-  if (reason === "turnstile") {
-    return { status: "需人工验证", code: -3, message: msg, usedProof: usedProof, tsBlocked: true };
-  }
-  if (d.code === 4 && reason === "device-mismatch") {
-    return {
-      status: "设备校验失败", code: -4,
-      message: "浏览器退出登录后重新登录，再重新抓包", usedProof: usedProof, tsBlocked: false
-    };
-  }
-  if (d.code === 0 || /got\s+\d+\s+points?/i.test(msg)) {
-    return {
-      status: "签到成功", code: 0, message: msg,
-      points: (d.points === undefined ? "0" : String(d.points)),
-      usedProof: usedProof, tsBlocked: false,
-      breakdown: (!d.repeated && d.breakdown) ? d.breakdown : null
-    };
-  }
-  if (d.code === 1 || /repeat|already|重复|已签到/i.test(msg)) {
-    return { status: "重复签到", code: 1, message: msg, points: "0", usedProof: usedProof, tsBlocked: false };
-  }
-  if (["没有权限", "未登录", "unauthorized", "forbidden"].some(function (k) {
-    return String(msg).toLowerCase().indexOf(k.toLowerCase()) !== -1;
-  })) {
-    return { status: "鉴权失败", code: -5, message: "Cookie 已失效，请重新抓包", usedProof: usedProof, tsBlocked: false };
-  }
-  return { status: "签到失败", code: (d.code === undefined ? -2 : d.code), message: msg, usedProof: usedProof, tsBlocked: false };
-}
-
-// ========== 结算面板解析 ==========
-function parseBreakdown(bd) {
-  if (!bd) return null;
-  var num = function (v) { return (v === undefined || v === null) ? 0 : (Number(v) || 0); };
-  var items = [
-    { label: "Base", value: num(bd.base) },
-    { label: "Plan", value: num(bd.level) },
-    { label: "Streak", value: num(bd.streak) },
-    { label: "Cable", value: num(bd.cable) },
-    { label: "Lucky", value: num(bd.lucky) },
-    { label: "Site", value: num(bd.site) },
-    { label: "ExitIP", value: num(bd.exitIp) }
-  ];
-  var sum = 0;
-  for (var i = 0; i < items.length; i++) sum += items[i].value;
-  var credited = num(bd.points);
-  var freeCap = num(bd.freeCap);
-  return {
-    items: items, sum: sum, credited: credited, freeCap: freeCap,
-    capped: freeCap > 0 && credited <= freeCap && sum > credited,
-    mismatch: Math.abs(sum - credited) > 0.001,
-    cableScore: (bd.cableScore === undefined || bd.cableScore === null) ? null : bd.cableScore
-  };
-}
-
-// ========== 抓包保存（单账号 · 幂等） ==========
-if (isGetHeader) {
-  var hdrs = $request.headers || {};
-  var reqUrl = String(($request && $request.url) || "");
-  var ck = normalizeCookie(getHeader(hdrs, "Cookie"));
-  var uaCap = String(getHeader(hdrs, "User-Agent") || DEFAULT_UA).trim();
-  var hostCap = (function () {
-    var h = hdrs.Host || hdrs.host;
-    if (h) return String(h).split(":")[0];
-    var m = reqUrl.match(/^https?:\/\/([^/]+)/);
-    return m ? String(m[1]).split(":")[0] : "";
-  })();
-
-  console.log("[CAPTURE] 命中 rewrite");
-  console.log("           URL  = " + reqUrl);
-  console.log("           Host = " + (hostCap || "(空)"));
-
-  if (!ck) {
-    console.log("[CAPTURE] 该请求没有 Cookie 头（可能是未登录状态或 API 不需要鉴权）");
-    $done({});
-  } else if (!hostCap) {
-    console.log("[CAPTURE] 无法识别域名");
-    $done({});
+      notify(
+        "GLaDOS Cookie 已捕获",
+        (prev === ck ? "内容未变" : (prev ? "已更新" : "首次获取")) +
+        " · 第 " + count + " 次",
+        "Cookie: " + ck.length + " 字符\n" +
+        "名称: " + names.join(", ") + "\n" +
+        "附带: " + (extra.join(", ") || "无") + "\n" +
+        "来源: " + url.replace(/^https?:\/\/[^/]+/, "")
+      );
+    }
   } else {
-    var v = validateCookie(ck);
-    if (!v.valid) {
-      console.log("[CAPTURE] Cookie 格式无效: " + v.message);
-      Logger.field("CookieRaw", ck.slice(0, 60) + "...");
-      notifyFn("GLaDOS 抓包失败", "Cookie 格式无效", v.message);
-      $done({});
-    } else {
-      var oldCookie = normalizeCookie($store.read(KEY_COOKIE) || "");
-      var oldUA = String($store.read(KEY_UA) || "");
-      var oldHost = String($store.read(KEY_HOST) || "");
-
-      var changed = (oldCookie !== ck) || (oldUA !== uaCap) || (oldHost !== hostCap);
-      var isFirst = !oldCookie || !oldHost;
-
-      if (!changed) {
-        console.log("[CAPTURE] Cookie 未变化，静默跳过（不弹窗）");
-        $done({});
-      } else {
-        $store.write(ck, KEY_COOKIE);
-        $store.write(uaCap, KEY_UA);
-        $store.write(hostCap, KEY_HOST);
-
-        console.log("[CAPTURE] ✅ 已写入存储");
-        Logger.field("Host", hostCap);
-        Logger.field("Cookie", ck.slice(0, 28) + "...(" + ck.length + " 字符)");
-        Logger.field("UA", uaCap.slice(0, 40) + "...");
-        Logger.field("Prefix", v.prefix + ":sess");
-
-        if (isSniBlockedHost(hostCap)) {
-          console.log("           ⚠️ 该域名存在 SNI 阻断风险，直连可能超时，签到请走代理");
-        }
-
-        notifyFn(
-          isFirst ? "GLaDOS 抓包 · 已保存" : "GLaDOS 抓包 · 已更新",
-          hostCap,
-          "Cookie " + ck.length + " 字符 · " + v.prefix + ":sess"
-        );
-        $done({});
-      }
+    // 规则触发了但没有 Cookie —— 重要诊断信息
+    if (CFG.notifyEveryCapture) {
+      notify(
+        "GLaDOS 规则已触发",
+        "但请求无 Cookie · 第 " + count + " 次",
+        "来源: " + url.replace(/^https?:\/\/[^/]+/, "") + "\n" +
+        "说明 rewrite 生效了，但请求头没有 Cookie。\n" +
+        "请在 Safari 里登录 glados.cloud。"
+      );
     }
   }
-} else {
-  // ========== 定时签到（单账号） ==========
-  var delay = Math.floor(Math.random() * 11);
 
-  setTimeout(function () {
-    Logger.scriptStart(SCRIPT_VERSION, getPlatform(), "Cron");
-
-    var cookie = normalizeCookie($store.read(KEY_COOKIE) || "");
-    var ua = String($store.read(KEY_UA) || DEFAULT_UA).trim() || DEFAULT_UA;
-    var host = String($store.read(KEY_HOST) || "").trim();
-
-    if (!cookie || !host) {
-      Logger.status("⚠️", "无 Cookie，请先抓包");
-      console.log("           抓包方法：登录控制台后进入任意页面（点导航即可）");
-      notifyFn("GLaDOS 签到", "无 Cookie", "打开控制台任意页面即可自动抓包");
-      $done();
-      return;
-    }
-    var vd = validateCookie(cookie);
-    if (!vd.valid) {
-      Logger.status("❌", "Cookie 无效");
-      Logger.field("Reason", vd.message);
-      notifyFn("GLaDOS 签到", "Cookie 无效", vd.message);
-      $done();
-      return;
-    }
-
-    Logger.field("Host", host);
-    if (isSniBlockedHost(host)) {
-      console.log("           ⚠️ " + host + " 存在 SNI 阻断风险，需走代理才能连通");
-    }
-    console.log("------------------------------------");
-
-    var st, pts, iqi, res, after, bd;
-
-    getStatus(cookie, host, ua).then(function (s) {
-      st = s;
-      Logger.field("Email", st.email);
-      Logger.field("Plan", "vip " + st.vip + " · 剩余 " + st.leftDays);
-      return getIQI(cookie, host, ua);
-    }).then(function (q) {
-      iqi = q;
-      return getPoints(cookie, host, ua);
-    }).then(function (p) {
-      pts = p;
-      Logger.field("Before", "积分 " + pts.points + " · 连续 " + pts.streak + " 天 · IQI " +
-        (iqi.score === null ? "N/A" : iqi.score));
-      return checkin(cookie, host, ua);
-    }).then(function (r) {
-      res = r;
-      bd = parseBreakdown(r.breakdown);
-      return getPoints(cookie, host, ua);
-    }).then(function (p2) {
-      after = p2;
-
-      var icon = res.code === 0 ? "✅" : res.code === 1 ? "🔁" : res.code === -3 ? "🛡️" : "❌";
-      Logger.status(icon, res.status);
-
-      if (res.code === 0 || res.code === 1) {
-        Logger.field("Challenge", res.usedProof ? "✅ nonce/proof 已提交" : "⚠️ 旧接口");
-      }
-      if (res.points && res.points !== "0") Logger.field("Points", "+" + res.points);
-
-      if (bd) {
-        var parts = [];
-        for (var i = 0; i < bd.items.length; i++) {
-          if (bd.items[i].value > 0) parts.push(bd.items[i].label + "+" + bd.items[i].value);
-        }
-        Logger.field("Settlement", parts.join(" ") || "全部为 0");
-        var note = bd.capped
-          ? " ⚠️ 被 freeCap 截断（少 " + (bd.sum - bd.credited) + "）"
-          : (bd.mismatch ? " ⚠️ 不一致（差 " + (bd.sum - bd.credited) + "）" : " ✓");
-        Logger.field("Sum", "逐项 " + bd.sum + " | 实得 " + bd.credited + note);
-        if (bd.freeCap > 0) Logger.field("FreeCap", "⚠️ 单次封顶 " + bd.freeCap + " 分，任意付款解除");
-        if (bd.items[6].value <= 0) console.log("           ExitIP +0：签到未走 GLaDOS 节点，走代理可 +1");
-      }
-
-      Logger.field("Days left", st.leftDays);
-      var delta = (after.pointsNum || 0) - (pts.pointsNum || 0);
-      Logger.field("Balance", after.points +
-        (delta !== 0 ? " (" + (delta > 0 ? "+" : "") + delta + ")" : " (签到前 " + pts.points + ")"));
-      if (res.message) Logger.field("Message", res.message);
-      Logger.separator();
-
-      if (res.tsBlocked) {
-        console.log("           ▸ 今日请手动签到：https://" + host + "/console/checkin");
-        console.log("           ▸ 或换域名（glados.rocks 不走 Cloudflare，延迟最低）重登后重新抓包");
-        notifyFn("🛡️ GLaDOS 需人工验证",
-          "今日签到被 Cloudflare 拦截",
-          "手动打开 " + host + "/console/checkin 签到（连签天数不受影响）");
-      } else if (res.code === 0) {
-        notifyFn("✅ GLaDOS 签到成功",
-          "+" + (res.points || "0") + " 分 · 连续 " + after.streak + " 天",
-          "余额 " + after.points + " · 剩余 " + st.leftDays);
-      } else if (res.code === 1) {
-        notifyFn("🔁 GLaDOS 今日已签到", "余额 " + after.points, "剩余 " + st.leftDays);
-      } else {
-        notifyFn("❌ GLaDOS 签到失败", res.status, res.message || "查看 QX 日志");
-      }
-      $done();
-    }).catch(function (e) {
-      Logger.status("❌", "异常: " + (e && e.message ? e.message : e));
-      notifyFn("❌ GLaDOS 签到异常", "脚本异常", String(e && e.message ? e.message : e));
-      $done();
-    });
-  }, delay * 1000);
+  finish({});
+  return;
 }
+
+// ============================================================
+// 分支 B：被 cron 触发 → 签到
+// ============================================================
+
+function getSession() {
+  // 1) 手动填的优先
+  if (CFG.manualCookie && CFG.manualCookie.trim()) return null;
+
+  // 2) 抓到的完整 headers
+  try {
+    var raw = storeGet(K_SESSION);
+    if (raw) {
+      var h = JSON.parse(raw);
+      if (h && typeof h === "object") return h;
+    }
+  } catch (e) {}
+  return null;
+}
+
+function getCookie() {
+  if (CFG.manualCookie && CFG.manualCookie.trim()) return CFG.manualCookie.trim();
+
+  // 优先从 session 里取，保证 Cookie 与 Authorization 同源
+  var sess = getSession();
+  if (sess) {
+    var c = pickHeader(sess, "cookie");
+    if (c) return String(c).trim();
+  }
+
+  var own = storeGet(K_COOKIE) || "";
+  return String(own).trim();
+}
+
+function buildHeaders(cookie) {
+  var h = {
+    "Cookie": cookie,
+    "User-Agent": CFG.ua,
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Referer": CFG.host + "/console/checkin",
+    "Origin": CFG.host,
+    "Content-Type": "application/json"
+  };
+
+  var sess = getSession();
+  if (sess) {
+    var skip = ["host", "content-length", "connection", "accept-encoding"];
+    for (var k in sess) {
+      if (!Object.prototype.hasOwnProperty.call(sess, k)) continue;
+      if (skip.indexOf(String(k).toLowerCase()) >= 0) continue;
+      h[k] = sess[k];
+    }
+    // Cookie 以实际使用的为准
+    for (var k2 in h) {
+      if (Object.prototype.hasOwnProperty.call(h, k2) &&
+          String(k2).toLowerCase() === "cookie") {
+        h[k2] = cookie;
+      }
+    }
+    if (!h["Cookie"] && !h["cookie"]) h["Cookie"] = cookie;
+  }
+
+  return h;
+}
+
+function fmtNum(v) {
+  var n = Number(v) || 0;
+  return n % 1 ? n.toFixed(1) : String(n);
+}
+
+function fmtBreakdown(res) {
+  var b = res.breakdown;
+  if (!b || typeof b !== "object") return "";
+  var parts = [];
+  if (b.base != null) parts.push("基础" + fmtNum(b.base));
+  if (Number(b.level) > 0) parts.push("套餐+" + fmtNum(b.level));
+  if (Number(b.streak) > 0) parts.push("连续+" + fmtNum(b.streak));
+  if (Number(b.cable) > 0) parts.push("线路+" + fmtNum(b.cable));
+  if (Number(b.lucky) > 0) parts.push("幸运+" + fmtNum(b.lucky));
+  if (Number(b.site) > 0) parts.push("站点+" + fmtNum(b.site));
+  if (Number(b.exitIp) > 0) parts.push("节点出口+" + fmtNum(b.exitIp));
+  if (!parts.length) return "";
+  var s = parts.join(" ");
+  if (Number(b.freeCap) > 0) {
+    s += "\n免费账号单次上限 " + fmtNum(b.freeCap) + " 分，任意付费可解除";
+  }
+  return s;
+}
+
+function fmtPoints(res) {
+  var pts = (res.points != null) ? res.points : "?";
+  var s = "积分 " + pts;
+  if (res.streak != null) s += "，连续 " + res.streak + " 天";
+  if (res.message) s += "（" + res.message + "）";
+  return s;
+}
+
+function parseJSON(text, tag) {
+  try { return JSON.parse(text); }
+  catch (e) { throw new Error(tag + " 返回非 JSON: " + String(text).slice(0, 100)); }
+}
+
+function doCheckin(attemptNo) {
+  var cookie = getCookie();
+
+  if (!cookie) {
+    notify("GLaDOS 签到", "未配置 Cookie",
+      "存储里没有抓到 Cookie。\n" +
+      "请用 Safari 打开 glados.cloud 控制台一次，\n" +
+      "等收到「Cookie 已捕获」通知后再试。");
+    return Promise.resolve({ ok: false, fatal: true });
+  }
+
+  var hdrs = buildHeaders(cookie);
+
+  return httpFetch({
+    url: CFG.host + "/api/user/checkin/challenge",
+    method: "GET",
+    headers: hdrs,
+    timeout: CFG.timeoutMs
+  }).then(function (r) {
+    var ch = parseJSON(r.body, "challenge");
+    if (ch.code !== 0) {
+      var err = new Error("challenge 失败 code=" + ch.code + " msg=" + (ch.message || ""));
+      err.code = ch.code;
+      throw err;
+    }
+
+    var startedAt = Date.now();
+    var proof = SHA256(ch.nonce + "." + CFG.salt);
+    if (!proof) throw new Error("SHA256 计算失败");
+
+    var tsState = ch.turnstile ? "timeout" : "off";
+    var wait = Math.max(0, CFG.minDelayMs - (Date.now() - startedAt));
+
+    return sleep(wait).then(function () {
+      return httpFetch({
+        url: CFG.host + "/api/user/checkin",
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          token: "glados.cloud",
+          nonce: ch.nonce,
+          proof: proof,
+          tsState: tsState
+        }),
+        timeout: CFG.timeoutMs
+      });
+    }).then(function (r2) {
+      var res = parseJSON(r2.body, "checkin");
+      return { res: res, ch: ch };
+    });
+  }).then(function (o) {
+    var res = o.res, ch = o.ch;
+
+    // code=1 + Tomorrow = 今日已签（不是失败）
+    if (res.code === 1 && /Tomorrow/i.test(String(res.message || ""))) {
+      var d1 = fmtBreakdown(res);
+      notify("GLaDOS 今日已签",
+        "今天已经签过了，明天再来" +
+        (d1 ? "\n" + d1 : ""));
+      return { ok: true, duplicate: true, res: res };
+    }
+
+    // 成功
+    if (res.code === 0 && res.reason !== "turnstile") {
+      var d = fmtBreakdown(res);
+      if (res.repeated) {
+        notify("GLaDOS 今日已签", fmtPoints(res) + (d ? "\n" + d : ""));
+      } else {
+        notify("GLaDOS 签到成功",
+          "✔ " + fmtPoints(res) + (d ? "\n" + d : "") +
+          "\nIP: " + (ch.ip || "?"));
+      }
+      return { ok: true, res: res };
+    }
+
+    // 需要人机验证
+    if (res.code === 0 && res.reason === "turnstile") {
+      notify("GLaDOS 签到失败",
+        "需要 Cloudflare 人机验证\n请在 Safari 打开签到页手动点一次");
+      return { ok: false, fatal: true };
+    }
+
+    // 设备不一致
+    if (res.code === 4 && res.reason === "device-mismatch") {
+      notify("GLaDOS 签到失败",
+        "设备不一致\n登录端 " + (res.loginDevice || "?") +
+        " / 当前 " + (res.currentDevice || "?") +
+        "\n请在 Safari 重新登录 glados.cloud");
+      return { ok: false, fatal: true };
+    }
+
+    // 未登录
+    if (res.code === -2) {
+      notify("GLaDOS 签到失败",
+        "Cookie 失效\n请用 Safari 重新登录 glados.cloud");
+      return { ok: false, fatal: true };
+    }
+
+    throw new Error("checkin code=" + res.code +
+      " reason=" + (res.reason || "-") + " msg=" + (res.message || "-"));
+
+  }).catch(function (e) {
+    var msg = (e && e.message) ? e.message : String(e);
+
+    if (/Tomorrow/i.test(msg)) {
+      notify("GLaDOS 今日已签", "今天已经签过了，明天再来");
+      return { ok: true, duplicate: true };
+    }
+
+    if (e && e.code === -2) {
+      notify("GLaDOS 签到失败",
+        "Cookie 失效\n请用 Safari 重新登录 glados.cloud");
+      return { ok: false, fatal: true };
+    }
+
+    if (attemptNo <= CFG.retries) {
+      return sleep(CFG.retryGapMs).then(function () {
+        return doCheckin(attemptNo + 1);
+      });
+    }
+
+    notify("GLaDOS 签到失败", "重试 " + CFG.retries + " 次仍未成功\n" + msg);
+    return { ok: false };
+  });
+}
+
+// ============================================================
+// 入口
+// ============================================================
+doCheckin(1).then(function () {
+  finish({});
+}).catch(function () {
+  finish({});
+});

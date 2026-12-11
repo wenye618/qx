@@ -1,108 +1,713 @@
 /*
-华住会 自动签到脚本 (防崩溃优化版)
-说明：加入了极其严格的 headers 空值过滤，并重写了底层 Env 框架，防止 QX 内部抛出 Object.assign 错误。
+ * 华住会 每日签到 · Quantumult X 优化版 v2.0
+ * ============================================================
+ * 【病灶一】误报成功（已实测复现）
+ *   网关在未登录/令牌失效时返回 HTTP 401，但 body 里 code 仍是 200：
+ *     {"businessCode":"1003","code":200,"message":"","responseDes":"未登录"}
+ *   原版判定 `obj.code === 0 || obj.code === 200 || ...` 必然命中 → 播报「签到成功 🎉」。
+ *   本版改为先判 HTTP 状态 + businessCode/responseDes，再判 code。
+ *
+ * 【病灶二】"账号有风险" 的真正成因
+ *   原版保存凭证时只硬编码 5 个头（Cookie/UA/Client-Platform/Origin/Referer），
+ *   且每次任务直接 GET /game/sign_in，中间不碰任何页面接口 —— 这是最典型的机器特征。
+ *   真实 H5 签到页（cdn.huazhu.com/hzapp-signinfe/）会先加载 sign_header、任务 Banner、
+ *   游戏信息等接口再点签到；风控（腾讯 SaaS + 极验）比对的就是这个行为序列。
+ *   本版签到前按真实页面顺序预热 warmupPaths，并在接口间与签到前加随机停顿。
+ *
+ * 【病灶三】固定整点触发
+ *   原版 cron `0 9 * * *` 每天同一秒直打签到接口。本版加 0~90s 随机错峰（jitterMaxSec）。
+ *
+ * 【病灶四】区域/网络
+ *   签到域名走代理节点＝机房 IP，是腾讯风控的高危特征。
+ *   本版文档与 conf 里显式给出 DOMAIN,appgw.huazhu.com,DIRECT，必须直连。
+ *
+ * 【病灶五】状态码与容错缺失
+ *   原版不识别 5004（今日已签）、不重试 429/5xx、不读下发的新 userToken、
+ *   不支持多账号、风控返回 code 9000 时只说"状态未知"。
+ *
+ * 【病灶六】Env 框架死代码
+ *   原版 Env 塞满了 BoxJs / Node / Surge / Loon 四端兼容：got、tough-cookie、
+ *   lodash_get/set、runScript、getScript、loaddata、writedata、time()、toObj/toStr…
+ *   在 QX 里 100% 不执行。本版只保留 QX 必需路径，并彻底不用 Object.assign
+ *   （全部逐字段赋值），从根上避免底层 Object.assign 相关崩溃。
+ *
+ * ------------------------------------------------------------
+ * [rewrite_local]
+ * ^https:\/\/appgw\.huazhu\.com\/game\/sign_in(\?.*)?$ url script-request-header https://raw.githubusercontent.com/wenye618/qx/main/js/hzh.js
+ *
+ * [task_local]
+ * 0 9 * * * https://raw.githubusercontent.com/wenye618/qx/main/js/hzh.js, tag=华住会签到, img-url=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/mini/Hotel.png
+ *
+ * [mitm]
+ * hostname = appgw.huazhu.com
+ *
+ * [filter_local]  ← 重要：签到域名必须直连，走代理节点 = 机房 IP = 必被风控
+ * DOMAIN,appgw.huazhu.com,DIRECT
+ * DOMAIN,cdn.huazhu.com,DIRECT
+ * ------------------------------------------------------------
+ * 可选调参（QX「存储」里写入 key = huazhu_cfg，值为 JSON）：
+ *   {"jitterMaxSec":90,"humanize":true,"retryTimes":3,"notifyOn":"all"}
+ * 全量参数见 DEFAULT_CFG。
+ */
 
-[rewrite_local]
-^https:\/\/appgw\.huazhu\.com\/game\/sign_in url script-request-header huazhu.js
+const NAME = "华住会签到";
+const KEY_ACCOUNTS = "huazhu_accounts_v2"; // 新：多账号数组
+const KEY_LEGACY = "huazhu_header";        // 旧：原版单账号 headers（自动迁移）
+const KEY_TOKEN = "huazhu_token";          // 手动令牌：免抓包逃生通道，多账号用 & 或换行
+const KEY_CFG = "huazhu_cfg";              // 可选运行时配置
 
-[task_local]
-0 9 * * * huazhu.js, tag=华住会签到, img-url=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/mini/Hotel.png
+const DEFAULT_CFG = {
+  api: "https://appgw.huazhu.com",
+  origin: "https://cdn.huazhu.com",
+  referer: "https://cdn.huazhu.com/hzapp-signinfe/",
+  accept: "application/json, text/plain, */*",
+  acceptLanguage: "zh-CN,zh;q=0.9",
+  // 兜底 UA：仅在抓包没拿到 UA（免抓包 token 模式）时使用
+  ua: "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114 Mobile Safari/537.36",
 
-[mitm]
-hostname = appgw.huazhu.com
-*/
+  // 拟人化：签到前先"打开签到页"
+  humanize: true,
+  warmupPaths: ["/game/sign_header", "/task/api/getTaskBanner", "/game/game/info"],
+  warmupGapMs: [400, 1300],     // 预热接口之间的间隔
+  preSignDelayMs: [2000, 5000], // 预热完到真正点签到之间的"阅读时间"
 
-const $ = new Env("华住会签到");
-const signHeaderKey = "huazhu_header";
+  // 错峰
+  jitterMaxSec: 90,   // 任务开始随机延迟 0~N 秒；0 = 关闭
+  gapMinMs: 1500,     // 多账号之间的间隔
+  gapMaxMs: 4000,
 
-let isGetCookie = typeof $request !== 'undefined';
+  // 容错
+  retryTimes: 3,
+  retryDelaySec: 60,
+  retryCodes: [429, 500, 502, 503, 504],
 
-if (isGetCookie) {
-    GetToken();
-} else {
-    checkIn();
-}
+  notifyOn: "all", // all | success | fail
+  maxAccounts: 10
+};
 
-function GetToken() {
-    if ($request.url.indexOf("/game/sign_in") > -1) {
-        let reqHeaders = $request.headers;
-        let saveHeaders = {
-            "Cookie": reqHeaders["Cookie"] || reqHeaders["cookie"] || "",
-            "User-Agent": reqHeaders["User-Agent"] || reqHeaders["user-agent"] || "",
-            "Client-Platform": reqHeaders["Client-Platform"] || reqHeaders["client-platform"] || "APP-IOS",
-            "Origin": "https://cdn.huazhu.com",
-            "Referer": "https://cdn.huazhu.com/"
+/* ============================ 精简 Env（仅保留 QX 必需） ============================ */
+
+class Env {
+  constructor(name) {
+    this.name = name;
+    this.startTime = Date.now();
+    this.logSeparator = "\n";
+    this.isMute = false;
+    this.dataFile = "huazhu_box.dat";
+    this.log("🔔 " + this.name + " 开始");
+  }
+
+  isQuanX() { return typeof $task !== "undefined"; }
+  isSurge() { return typeof $httpClient !== "undefined" && typeof $loon === "undefined"; }
+  isLoon() { return typeof $loon !== "undefined"; }
+  isNode() { return typeof module !== "undefined" && !!module.exports && typeof process !== "undefined"; }
+
+  /* --- 存储 --- */
+  getval(key) {
+    if (this.isQuanX()) return $prefs.valueForKey(key);
+    if (this.isSurge() || this.isLoon()) return $persistentStore.read(key);
+    if (this.isNode()) {
+      const d = this._load();
+      return d[key] === undefined ? null : d[key];
+    }
+    return null;
+  }
+
+  setval(value, key) {
+    if (this.isQuanX()) { $prefs.setValueForKey(value, key); return true; }
+    if (this.isSurge() || this.isLoon()) { $persistentStore.write(value, key); return true; }
+    if (this.isNode()) {
+      const d = this._load();
+      d[key] = value;
+      this._save(d);
+      return true;
+    }
+    return false;
+  }
+
+  getjson(key, fallback) {
+    const v = this.getval(key);
+    if (v === null || v === undefined || v === "") return fallback;
+    if (typeof v === "object") return v;
+    try { return JSON.parse(v); } catch (e) { return fallback; }
+  }
+
+  setjson(value, key) {
+    try { return this.setval(JSON.stringify(value), key); } catch (e) { return false; }
+  }
+
+  /* --- 网络 --- */
+  fetch(options) {
+    const opts = typeof options === "string" ? { url: options } : options;
+    if (this.isQuanX()) {
+      return $task.fetch(opts).then(function (r) {
+        return { statusCode: r.statusCode || r.status || 0, headers: r.headers || {}, body: r.body || "" };
+      });
+    }
+    if (this.isSurge() || this.isLoon()) {
+      return new Promise(function (resolve, reject) {
+        const cb = function (err, resp, body) {
+          if (err) return reject(new Error(typeof err === "string" ? err : JSON.stringify(err)));
+          resolve({
+            statusCode: (resp && (resp.status || resp.statusCode)) || 0,
+            headers: (resp && resp.headers) || {},
+            body: body || (resp && resp.body) || ""
+          });
         };
-        
-        if (saveHeaders.Cookie) {
-            $.setdata(JSON.stringify(saveHeaders), signHeaderKey);
-            $.msg($.name, "获取 Cookie 成功 🎉", "华住会签到凭证已保存，可以手动测试啦");
-        }
+        if (String(opts.method || "GET").toUpperCase() === "POST") $httpClient.post(opts, cb);
+        else $httpClient.get(opts, cb);
+      });
     }
-    $.done();
+    if (this.isNode()) return this._nodeRequest(opts);
+    return Promise.reject(new Error("不支持的运行环境"));
+  }
+
+  get(options) {
+    const opts = {};
+    for (const k in options) opts[k] = options[k];
+    opts.method = "GET";
+    return this.fetch(opts);
+  }
+
+  post(options) {
+    const opts = {};
+    for (const k in options) opts[k] = options[k];
+    opts.method = "POST";
+    return this.fetch(opts);
+  }
+
+  _nodeRequest(opts) {
+    return new Promise(function (resolve, reject) {
+      const u = new URL(opts.url);
+      const lib = u.protocol === "http:" ? require("http") : require("https");
+      const req = lib.request(
+        {
+          hostname: u.hostname,
+          port: u.port || (u.protocol === "http:" ? 80 : 443),
+          path: u.pathname + (u.search || ""),
+          method: opts.method || "GET",
+          headers: opts.headers || {}
+        },
+        function (res) {
+          let buf = "";
+          res.setEncoding("utf8");
+          res.on("data", function (c) { buf += c; });
+          res.on("end", function () {
+            resolve({ statusCode: res.statusCode, headers: res.headers || {}, body: buf });
+          });
+        }
+      );
+      req.on("error", reject);
+      if (opts.body) req.write(opts.body);
+      req.end();
+    });
+  }
+
+  /* --- 通知 / 日志 --- */
+  log() {
+    const args = Array.prototype.slice.call(arguments);
+    console.log(args.join(this.logSeparator));
+  }
+
+  logErr(e) {
+    console.log("❗️ " + this.name + " 错误：" + String((e && e.stack) || e));
+  }
+
+  msg(title, subtitle, body) {
+    const t = title || this.name;
+    const s = subtitle || "";
+    const b = body || "";
+    if (!this.isMute) {
+      if (this.isQuanX()) $notify(t, s, b);
+      else if (this.isSurge() || this.isLoon()) $notification.post(t, s, b);
+    }
+    console.log("📣 " + t + (s ? " | " + s : "") + (b ? "\n" + b : ""));
+  }
+
+  wait(ms) {
+    return new Promise(function (r) { setTimeout(r, ms); });
+  }
+
+  done(value) {
+    const cost = ((Date.now() - this.startTime) / 1000).toFixed(1);
+    this.log("🔔 " + this.name + " 结束，耗时 " + cost + "s");
+    if (typeof $done === "function") $done(value || {});
+  }
+
+  /* --- Node 落盘（QX 不执行） --- */
+  _load() {
+    if (!this._cache) {
+      try {
+        this.fs = this.fs || require("fs");
+        this.path = this.path || require("path");
+        const f = this.path.resolve(this.dataFile);
+        this._cache = this.fs.existsSync(f) ? JSON.parse(this.fs.readFileSync(f, "utf8")) : {};
+      } catch (e) {
+        this._cache = {};
+      }
+    }
+    return this._cache;
+  }
+
+  _save(data) {
+    try {
+      this.fs = this.fs || require("fs");
+      this.path = this.path || require("path");
+      this.fs.writeFileSync(this.path.resolve(this.dataFile), JSON.stringify(data));
+      this._cache = data;
+    } catch (e) {}
+  }
 }
 
-function checkIn() {
-    let headersStr = $.getdata(signHeaderKey);
+/* ============================ 初始化 ============================ */
 
-    if (!headersStr) {
-        $.msg($.name, "签到失败 ⚠️", "未找到 Cookie，请先在 App 内执行一次签到。");
-        $.done();
-        return;
+const $ = new Env(NAME);
+let CFG = mergeCfg(DEFAULT_CFG, $.getjson(KEY_CFG, null));
+
+// 仅本地自测用：QX 里没有 process，此处恒不生效
+if (typeof process !== "undefined" && process && process.env && process.env.HZ_API_BASE) {
+  CFG.api = process.env.HZ_API_BASE;
+}
+
+if (typeof $request !== "undefined") {
+  capture();
+} else {
+  main().catch(function (e) {
+    $.logErr(e);
+    $.msg(NAME, "任务异常 ⚠️", String((e && e.message) || e));
+    $.done();
+  });
+}
+
+/* ============================ 抓包：保存凭证 ============================ */
+
+function capture() {
+  try {
+    const req = $request || {};
+    const url = String(req.url || "");
+    if (!/\/game\/sign_in(\?|$)/.test(url)) return;
+
+    const raw = lowerHeaders(req.headers);
+    const cookie = raw["cookie"] || "";
+    const token = tokenOf(cookie);
+    if (!token) {
+      $.log("未捕获到 userToken，忽略本次：" + url);
+      return;
     }
 
-    let headers = {};
-    try {
-        let rawHeaders = JSON.parse(headersStr);
-        // 【核心优化】极限清理：确保 headers 里没有任何 null 或 undefined，防止引发 QX 底层报错
-        for (let key in rawHeaders) {
-            if (rawHeaders[key] !== null && rawHeaders[key] !== undefined && rawHeaders[key] !== "") {
-                headers[key] = String(rawHeaders[key]);
-            }
-        }
-    } catch (e) {
-        $.msg($.name, "数据解析错误", "请重新抓包获取 Cookie");
-        $.done();
-        return;
-    }
-
-    // 动态生成时间戳
-    let timestamp = Math.floor(Date.now() / 1000);
-    let url = `https://appgw.huazhu.com/game/sign_in?date=${timestamp}`;
-
-    let request = {
-        url: url,
-        method: "GET",
-        headers: headers
+    const account = {
+      token: token,
+      cookie: cookie,
+      ua: raw["user-agent"] || "",
+      platform: raw["client-platform"] || "",
+      auth: raw["authorization"] || raw["access-token"] || raw["x-access-token"] || "",
+      updated: Date.now()
     };
 
-    $.log(`[签到] 请求: ${url}`);
+    const list = loadAccounts();
+    const idx = indexOfToken(list, token);
+    if (idx >= 0) list[idx] = account;
+    else list.push(account);
+    const kept = list.slice(-CFG.maxAccounts);
+    saveAccounts(kept);
 
-    $.get(request, (error, response, data) => {
-        try {
-            if (error) {
-                $.msg($.name, "请求报错", JSON.stringify(error));
-            } else {
-                let obj = JSON.parse(data);
-                
-                if (obj.code === 0 || obj.code === 200 || (obj.message && obj.message.includes("成功"))) {
-                    $.msg($.name, "签到成功 🎉", obj.message || "积分已到账");
-                } else if (obj.message && (obj.message.includes("已经") || obj.message.includes("重复") || obj.message.includes("已签"))) {
-                    $.msg($.name, "今日已签到过啦 ☕️", obj.message);
-                } else {
-                    $.msg($.name, "签到提示", obj.message || "状态未知，请查看日志详细返回数据");
-                    $.log("华住会返回数据：" + data);
-                }
-            }
-        } catch (e) {
-            $.msg($.name, "解析数据失败", "服务器返回数据异常");
-            $.log(e);
-        } finally {
-            $.done();
-        }
-    });
+    $.msg(NAME, "凭证已保存 🎉", "当前共 " + kept.length + " 个账号，签到任务可正常运行");
+  } catch (e) {
+    $.logErr(e);
+  } finally {
+    $.done({});
+  }
 }
 
-// 【框架优化】去除了所有的 Object.assign，换成最稳妥的遍历赋值，彻底阻绝底层崩溃
-// prettier-ignore
-function Env(t,e){class s{constructor(t){this.env=t}send(t,e="GET"){t="string"==typeof t?{url:t}:t;let s=this.get;return"POST"===e&&(s=this.post),new Promise((e,i)=>{s.call(this,t,(t,s,r)=>{t?i(t):e(s)})})}get(t){return this.send.call(this.env,t)}post(t){return this.send.call(this.env,t,"POST")}}return new class{constructor(t,e){this.name=t,this.http=new s(this),this.data=null,this.dataFile="box.dat",this.logs=[],this.isMute=!1,this.isNeedRewrite=!1,this.logSeparator="\n",this.startTime=(new Date).getTime();if(e){for(let i in e){this[i]=e[i]}}this.log("",`🔔${this.name}, 开始!`)}isNode(){return"undefined"!=typeof module&&!!module.exports}isQuanX(){return"undefined"!=typeof $task}isSurge(){return"undefined"!=typeof $httpClient&&"undefined"==typeof $loon}isLoon(){return"undefined"!=typeof $loon}toObj(t,e=null){try{return JSON.parse(t)}catch{return e}}toStr(t,e=null){try{return JSON.stringify(t)}catch{return e}}getjson(t,e){let s=e;const i=this.getdata(t);if(i)try{s=JSON.parse(this.getdata(t))}catch{}return s}setjson(t,e){try{return this.setdata(JSON.stringify(t),e)}catch{return!1}}getScript(t){return new Promise(e=>{this.get({url:t},(t,s,i)=>e(i))})}runScript(t,e){return new Promise(s=>{let i=this.getdata("@chavy_boxjs_userCfgs.httpapi");i=i?i.replace(/\n/g,"").trim():i;let r=this.getdata("@chavy_boxjs_userCfgs.httpapi_timeout");r=r?1*r:20,r=e&&e.timeout?e.timeout:r;const[o,h]=i.split("@"),a={url:`http://${h}/v1/scripting/evaluate`,body:{script_text:t,mock_type:"cron",timeout:r},headers:{"X-Key":o,Accept:"*/*"}};this.post(a,(t,e,i)=>s(i))}).catch(t=>this.logErr(t))}loaddata(){if(!this.isNode())return{};{this.fs=this.fs?this.fs:require("fs"),this.path=this.path?this.path:require("path");const t=this.path.resolve(this.dataFile),e=this.path.resolve(process.cwd(),this.dataFile),s=this.fs.existsSync(t),i=!s&&this.fs.existsSync(e);if(!s&&!i)return{};{const i=s?t:e;try{return JSON.parse(this.fs.readFileSync(i))}catch(t){return{}}}}}writedata(){if(this.isNode()){this.fs=this.fs?this.fs:require("fs"),this.path=this.path?this.path:require("path");const t=this.path.resolve(this.dataFile),e=this.path.resolve(process.cwd(),this.dataFile),s=this.fs.existsSync(t),i=!s&&this.fs.existsSync(e),r=JSON.stringify(this.data);s?this.fs.writeFileSync(t,r):i?this.fs.writeFileSync(e,r):this.fs.writeFileSync(t,r)}}lodash_get(t,e,s){const i=e.replace(/\[(\d+)\]/g,".$1").split(".");let r=t;for(const t of i)if(r=Object(r)[t],void 0===r)return s;return r}lodash_set(t,e,s){return Object(t)!==t?t:(Array.isArray(e)||(e=e.toString().match(/[^.[\]]+/g)||[]),e.slice(0,-1).reduce((t,s,i)=>Object(t[s])===t[s]?t[s]:t[s]=Math.abs(e[i+1])>>0==+e[i+1]?[]:{},t)[e[e.length-1]]=s,t)}getdata(t){let e=this.getval(t);if(/^@/.test(t)){const[,s,i]=/^@(.*?)\.(.*?)$/.exec(t),r=s?this.getval(s):"";if(r)try{const t=JSON.parse(r);e=t?this.lodash_get(t,i,""):e}catch(t){e=""}}return e}setdata(t,e){let s=!1;if(/^@/.test(e)){const[,i,r]=/^@(.*?)\.(.*?)$/.exec(e),o=this.getval(i),h=i?"null"===o?null:o||"{}":"{}";try{const e=JSON.parse(h);this.lodash_set(e,r,t),s=this.setval(JSON.stringify(e),i)}catch(e){const o={};this.lodash_set(o,r,t),s=this.setval(JSON.stringify(o),i)}}else s=this.setval(t,e);return s}getval(t){return this.isSurge()||this.isLoon()?$persistentStore.read(t):this.isQuanX()?$prefs.valueForKey(t):this.isNode()?(this.data=this.loaddata(),this.data[t]):this.data&&this.data[t]||null}setval(t,e){return this.isSurge()||this.isLoon()?$persistentStore.write(t,e):this.isQuanX()?$prefs.setValueForKey(t,e):this.isNode()?(this.data=this.loaddata(),this.data[e]=t,this.writedata(),!0):this.data&&this.data[e]||null}initGotEnv(t){this.got=this.got?this.got:require("got"),this.cktough=this.cktough?this.cktough:require("tough-cookie"),this.ckjar=this.ckjar?this.ckjar:new this.cktough.CookieJar,t&&(t.headers=t.headers?t.headers:{},void 0===t.headers.Cookie&&void 0===t.cookieJar&&(t.cookieJar=this.ckjar))}get(t,e=(()=>{})){t.headers&&(delete t.headers["Content-Type"],delete t.headers["Content-Length"]),this.isSurge()||this.isLoon()?(this.isSurge()&&this.isNeedRewrite&&(t.headers=t.headers||{},t.headers["X-Surge-Skip-Scripting"]=!1),$httpClient.get(t,(t,s,i)=>{!t&&s&&(s.body=i,s.statusCode=s.status),e(t,s,i)})):this.isQuanX()?(this.isNeedRewrite&&(t.opts=t.opts||{},t.opts.hints=!1),$task.fetch(t).then(t=>{const{statusCode:s,statusCode:i,headers:r,body:o}=t;e(null,{status:s,statusCode:i,headers:r,body:o},o)},t=>e(t))):this.isNode()&&(this.initGotEnv(t),this.got(t).on("redirect",(t,e)=>{try{if(t.headers["set-cookie"]){const s=t.headers["set-cookie"].map(this.cktough.Cookie.parse).toString();this.ckjar.setCookieSync(s,null),e.cookieJar=this.ckjar}}catch(t){this.logErr(t)}}).then(t=>{const{statusCode:s,statusCode:i,headers:r,body:o}=t;e(null,{status:s,statusCode:i,headers:r,body:o},o)},t=>{const{message:s,response:i}=t;e(s,i,i&&i.body)}))}post(t,e=(()=>{})){if(t.body&&t.headers&&!t.headers["Content-Type"]&&(t.headers["Content-Type"]="application/x-www-form-urlencoded"),t.headers&&delete t.headers["Content-Length"],this.isSurge()||this.isLoon())this.isSurge()&&this.isNeedRewrite&&(t.headers=t.headers||{},t.headers["X-Surge-Skip-Scripting"]=!1),$httpClient.post(t,(t,s,i)=>{!t&&s&&(s.body=i,s.statusCode=s.status),e(t,s,i)});else if(this.isQuanX())t.method="POST",this.isNeedRewrite&&(t.opts=t.opts||{},t.opts.hints=!1),$task.fetch(t).then(t=>{const{statusCode:s,statusCode:i,headers:r,body:o}=t;e(null,{status:s,statusCode:i,headers:r,body:o},o)},t=>e(t));else if(this.isNode()){this.initGotEnv(t);const{url:s,...i}=t;this.got.post(s,i).then(t=>{const{statusCode:s,statusCode:i,headers:r,body:o}=t;e(null,{status:s,statusCode:i,headers:r,body:o},o)},t=>{const{message:s,response:i}=t;e(s,i,i&&i.body)})}}time(t){let e={"M+":(new Date).getMonth()+1,"d+":(new Date).getDate(),"H+":(new Date).getHours(),"m+":(new Date).getMinutes(),"s+":(new Date).getSeconds(),"q+":Math.floor(((new Date).getMonth()+3)/3),S:(new Date).getMilliseconds()};/(y+)/.test(t)&&(t=t.replace(RegExp.$1,((new Date).getFullYear()+"").substr(4-RegExp.$1.length)));for(let s in e)new RegExp("("+s+")").test(t)&&(t=t.replace(RegExp.$1,1==RegExp.$1.length?e[s]:("00"+e[s]).substr((""+e[s]).length)));return t}msg(e=t,s="",i="",r){const o=t=>{if(!t)return t;if("string"==typeof t)return this.isLoon()?t:this.isQuanX()?{"open-url":t}:this.isSurge()?{url:t}:void 0;if("object"==typeof t){if(this.isLoon()){let e=t.openUrl||t.url||t["open-url"],s=t.mediaUrl||t["media-url"];return{openUrl:e,mediaUrl:s}}if(this.isQuanX()){let e=t["open-url"]||t.url||t.openUrl,s=t["media-url"]||t.mediaUrl;return{"open-url":e,"media-url":s}}if(this.isSurge()){let e=t.url||t.openUrl||t["open-url"];return{url:e}}}};this.isMute||(this.isSurge()||this.isLoon()?$notification.post(e,s,i,o(r)):this.isQuanX()&&$notify(e,s,i,o(r)));let h=["","============== 系统通知 =============="];h.push(e),s&&h.push(s),i&&h.push(i),console.log(h.join("\n")),this.logs=this.logs.concat(h)}log(...t){t.length>0&&(this.logs=[...this.logs,...t]),console.log(t.join(this.logSeparator))}logErr(t,e){const s=!this.isSurge()&&!this.isQuanX()&&!this.isLoon();s?this.log("",`❗️${this.name}, 错误!`,t.stack):this.log("",`❗️${this.name}, 错误!`,t)}wait(t){return new Promise(e=>setTimeout(e,t))}done(t={}){const e=(new Date).getTime(),s=(e-this.startTime)/1e3;this.log("",`🔔${this.name}, 结束! 耗时 ${s} 秒`),this.log(),(this.isSurge()||this.isQuanX()||this.isLoon())&&$done(t)}}(t,e)}
+/* ============================ 主流程：签到 ============================ */
+
+async function main() {
+  const accounts = loadAccounts();
+  if (!accounts.length) {
+    $.msg(NAME, "签到失败 ⚠️", "未找到凭证：先在 App 里打开签到页抓一次包（rewrite 需开启）");
+    $.done();
+    return;
+  }
+
+  $.log("账号数 " + accounts.length + "｜humanize=" + CFG.humanize + "｜api=" + CFG.api);
+
+  if (CFG.jitterMaxSec > 0) {
+    const d = randInt(0, CFG.jitterMaxSec);
+    if (d > 3) {
+      $.log("随机错峰 " + d + "s 后开始（降低固定时刻的机器特征）");
+      await $.wait(d * 1000);
+    }
+  }
+
+  const lines = [];
+  let okCount = 0;
+
+  for (let i = 0; i < accounts.length; i++) {
+    const acc = accounts[i];
+    if (i > 0) await $.wait(randInt(CFG.gapMinMs, CFG.gapMaxMs));
+    try {
+      const r = await signOne(acc, i + 1);
+      lines.push(r.text);
+      if (r.ok) okCount++;
+      if (r.cookie) {
+        // 滑动续期：服务器下发了新令牌，同步 cookie 与 token 字段
+        acc.cookie = r.cookie;
+        acc.token = tokenOf(r.cookie) || acc.token;
+        acc.updated = Date.now();
+        $.log("[续期] 账号" + (i + 1) + " 收到服务器下发的新 userToken，已保存");
+      }
+    } catch (e) {
+      lines.push("账号" + (i + 1) + " ❌ 请求异常：" + String((e && e.message) || e));
+      $.logErr(e);
+    }
+  }
+
+  saveAccounts(accounts);
+  lines.forEach(function (l) { $.log(l); });
+
+  const allOk = okCount === accounts.length;
+  if (shouldNotify(allOk)) {
+    $.msg(
+      allOk ? NAME + " 成功 🎉" : NAME + " 需关注 ⚠️",
+      "成功 " + okCount + "/" + accounts.length,
+      lines.join("\n")
+    );
+  }
+  $.done();
+}
+
+async function signOne(acc, idx) {
+  const tag = "账号" + idx;
+  await warmup(acc);
+
+  const path = "/game/sign_in?date=" + Math.floor(Date.now() / 1000);
+  const res = await request(path, acc);
+  const fresh = freshCookie(res.headers, acc.cookie);
+  const data = parseJson(res.body);
+  const out = { ok: false, text: "", cookie: fresh || "" };
+  const status = res.statusCode || 0;
+
+  // ★ 关键：网关对未登录/过期会返回 HTTP 401，但 body 里 code 仍是 200
+  //   {"businessCode":"1003","code":200,"responseDes":"未登录"}
+  //   必须先按 HTTP 状态与 businessCode 判定，否则会把"未登录"误报成"签到成功"。
+  if (status === 401 || status === 403 || isAuthError(data)) {
+    out.text = tag + " 🔑 鉴权失败（HTTP " + status + " / " + describe(data) + "）" +
+      "：userToken 已失效或被顶号，请重新在 App 打开签到页抓包";
+    out.cookie = "";
+    return out;
+  }
+
+  if (!data) {
+    out.text = tag + " ❌ 返回非 JSON（HTTP " + status + "）：" + snippet(res.body);
+    return out;
+  }
+
+  const code = data.code;
+  const msg = String(data.message || data.msg || "");
+  const content = data.content && typeof data.content === "object" ? data.content : null;
+  const risk = content && content.riskResult ? content.riskResult : null;
+
+  // 1) 成功
+  if (code === 200 && status < 400) {
+    out.ok = true;
+    out.text = tag + " ✅ 签到成功" + (msg ? "（" + msg + "）" : "") + (await statusText(acc));
+    return out;
+  }
+
+  // 2) 今日已签
+  if (code === 5004 || /已签到|已经签到|重复签到|今日.*签/.test(msg)) {
+    out.ok = true;
+    out.text = tag + " ☕ 今日已签到" + (await statusText(acc));
+    return out;
+  }
+
+  // 3) 风控（原版在这里误报为"状态未知"）
+  if (code === 9000 || risk) {
+    const rc = risk && risk.resultCode ? risk.resultCode : "-";
+    const reason = risk && risk.reasonCode ? risk.reasonCode : "-";
+    out.text =
+      tag + " ⚠️ 触发风控（" + rc + " / " + reason + "）：" + (msg || "需人机校验") + "\n" +
+      "   处置：① 该账号停用脚本 1~2 周，用 App 手动签到养号；\n" +
+      "   ② 确认 appgw.huazhu.com 走 DIRECT 直连（经代理节点 = 机房 IP，必被风控）；\n" +
+      "   ③ 恢复后保持 humanize 开启、不要整点固定时间签。";
+    return out;
+  }
+
+  // 4) 其它
+  out.text = tag + " ❌ 签到失败 code=" + code + "（" + describe(data) + "）：" +
+    (msg || "未知状态") + snippet(res.body);
+  return out;
+}
+
+/* ============================ 请求层 ============================ */
+
+function buildHeaders(acc) {
+  // 白名单重建：只保留鉴权凭证与客户端标识，其余按 H5 页面真实值补齐。
+  // 不重放抓包里的 x-hz-*/sec-*/Host/Content-Length 等一次性字段。
+  const h = {
+    Accept: CFG.accept,
+    "Accept-Language": CFG.acceptLanguage,
+    Origin: CFG.origin,
+    Referer: CFG.referer,
+    Cookie: acc.cookie
+  };
+  if (acc.ua) h["User-Agent"] = acc.ua;
+  else if (CFG.ua) h["User-Agent"] = CFG.ua;
+  if (acc.platform) h["Client-Platform"] = acc.platform;
+  if (acc.auth) h["Authorization"] = acc.auth;
+  return h;
+}
+
+async function request(path, acc) {
+  const url = /^https?:/.test(path) ? path : CFG.api + path;
+  const opts = { url: url, method: "GET", headers: buildHeaders(acc) };
+  let lastErr = null;
+
+  for (let attempt = 0; attempt <= CFG.retryTimes; attempt++) {
+    try {
+      const res = await $.fetch(opts);
+      const status = res.statusCode || 0;
+      if (CFG.retryCodes.indexOf(status) > -1 && attempt < CFG.retryTimes) {
+        const wait = retryAfterSec(res.headers) || CFG.retryDelaySec * (attempt + 1);
+        $.log("[重试] " + path + " → " + status + "，" + wait + "s 后重试（" + (attempt + 1) + "/" + CFG.retryTimes + "）");
+        await $.wait(wait * 1000);
+        continue;
+      }
+      return res;
+    } catch (e) {
+      lastErr = e;
+      if (attempt < CFG.retryTimes) {
+        const wait = CFG.retryDelaySec * (attempt + 1);
+        $.log("[重试] " + path + " 网络异常（" + String((e && e.message) || e) + "），" + wait + "s 后重试");
+        await $.wait(wait * 1000);
+        continue;
+      }
+    }
+  }
+  throw lastErr || new Error("请求失败：" + path);
+}
+
+async function warmup(acc) {
+  if (!CFG.humanize) return;
+  for (let i = 0; i < CFG.warmupPaths.length; i++) {
+    try {
+      await request(CFG.warmupPaths[i], acc);
+    } catch (e) {
+      $.log("[预热] " + CFG.warmupPaths[i] + " 忽略异常");
+    }
+    await $.wait(randInt(CFG.warmupGapMs[0], CFG.warmupGapMs[1]));
+  }
+  await $.wait(randInt(CFG.preSignDelayMs[0], CFG.preSignDelayMs[1]));
+}
+
+async function statusText(acc) {
+  try {
+    const res = await request("/game/sign_header", acc);
+    const d = parseJson(res.body);
+    const c = d && d.content;
+    if (!c || typeof c !== "object") return "";
+    const parts = [];
+    if (c.memberPoint !== undefined && c.memberPoint !== null) parts.push("积分 " + c.memberPoint);
+    if (c.yearSignInCount !== undefined && c.yearSignInCount !== null) parts.push("今年累计 " + c.yearSignInCount + " 天");
+    return parts.length ? "｜" + parts.join(" ") : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+/* ============================ 存储 ============================ */
+
+function loadAccounts() {
+  let list = $.getjson(KEY_ACCOUNTS, null);
+  if (!Array.isArray(list)) list = [];
+  list = list.filter(function (a) { return a && a.cookie && tokenOf(a.cookie); });
+
+  // 兼容旧版单账号存储（原版存的是 headers 对象）
+  if (!list.length) {
+    const legacy = $.getjson(KEY_LEGACY, null);
+    if (legacy) {
+      const cookie = legacy.Cookie || legacy.cookie || "";
+      const token = tokenOf(cookie);
+      if (token) {
+        list.push({
+          token: token,
+          cookie: cookie,
+          ua: legacy["User-Agent"] || legacy.ua || "",
+          platform: legacy["Client-Platform"] || legacy.platform || "",
+          auth: "",
+          updated: 0
+        });
+        $.log("已从旧版存储迁移 1 个账号");
+      }
+    }
+  }
+
+  // 免抓包逃生通道：直接填 userToken（网页端 F12 就能拿到）
+  if (!list.length) {
+    const manual = String($.getval(KEY_TOKEN) || "").trim();
+    if (manual) {
+      manual.split(/[&\n\r]+/).forEach(function (raw) {
+        const t = raw.trim();
+        if (!t) return;
+        const token = /^[^=;]+=/.test(t) ? tokenOf(t) : t;
+        if (!token) return;
+        if (indexOfToken(list, token) >= 0) return;
+        list.push({
+          token: token,
+          cookie: "userToken=" + token,
+          ua: DEFAULT_CFG.ua,
+          platform: "APP-IOS",
+          auth: "",
+          updated: Date.now()
+        });
+      });
+      if (list.length) $.log("已从 " + KEY_TOKEN + " 载入 " + list.length + " 个账号（免抓包模式）");
+    }
+  }
+
+  return list;
+}
+
+function saveAccounts(list) {
+  $.setjson(list || [], KEY_ACCOUNTS);
+}
+
+function indexOfToken(list, token) {
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].token === token) return i;
+  }
+  return -1;
+}
+
+/* ============================ 小工具 ============================ */
+
+function lowerHeaders(h) {
+  const out = {};
+  if (!h || typeof h !== "object") return out;
+  for (const k in h) {
+    const v = h[k];
+    if (v === null || v === undefined || v === "") continue;
+    out[String(k).toLowerCase()] = String(v);
+  }
+  return out;
+}
+
+function tokenOf(cookie) {
+  const m = /(?:^|;\s*)userToken=([^;]+)/.exec(String(cookie || ""));
+  if (!m) return "";
+  try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+}
+
+function tokenFromSetCookie(headers, oldCookie) {
+  try {
+    if (!headers) return "";
+    const oldToken = tokenOf(oldCookie);
+    const newToken = pickNewToken(headers, oldToken);
+    if (!newToken) return "";
+    const rest = String(oldCookie || "").replace(/(^|;\s*)userToken=[^;]*/g, "$1");
+    return "userToken=" + newToken + (rest ? ";" + rest.replace(/^;/, "") : "");
+  } catch (e) {}
+  return "";
+}
+
+// 网关在 access-control-expose-headers 里公开了 userToken / sk，说明新令牌可能随响应下发改写
+function freshCookie(headers, oldCookie) {
+  return tokenFromSetCookie(headers, oldCookie);
+}
+
+function pickNewToken(headers, oldToken) {
+  const h = lowerHeaders(headers);
+  const candidates = [];
+
+  const raw = h["set-cookie"];
+  if (raw) {
+    const arr = Array.isArray(raw) ? raw : [String(raw)];
+    for (let i = 0; i < arr.length; i++) {
+      const m = /userToken=([^;]+)/.exec(String(arr[i]));
+      if (m && m[1]) candidates.push(m[1]);
+    }
+  }
+  ["usertoken", "user-token", "x-usertoken"].forEach(function (k) {
+    if (h[k]) candidates.push(String(h[k]));
+  });
+
+  for (let i = 0; i < candidates.length; i++) {
+    let t = candidates[i];
+    try { t = decodeURIComponent(t); } catch (e) {}
+    if (t && t !== oldToken && t.length > 8) return t;
+  }
+  return "";
+}
+
+// 网关的错误结构：{"businessCode":"1003","code":200,"responseDes":"未登录"}
+function isAuthError(data) {
+  if (!data || typeof data !== "object") return false;
+  const bc = String(data.businessCode || "");
+  const des = String(data.responseDes || "");
+  if (bc === "1003") return true;
+  if (/未登录|未登陆|登录失效|token.*(失效|过期)|Unauthorized/i.test(des)) return true;
+  if (/Unauthorized|未登录|登录失效/i.test(String(data.message || ""))) return true;
+  return false;
+}
+
+function describe(data) {
+  if (!data || typeof data !== "object") return "-";
+  const bits = [];
+  if (data.businessCode !== undefined) bits.push("businessCode=" + data.businessCode);
+  if (data.responseDes !== undefined && data.responseDes !== null && data.responseDes !== "null") {
+    bits.push("responseDes=" + data.responseDes);
+  }
+  return bits.length ? bits.join(" ") : "-";
+}
+
+
+function parseJson(body) {
+  if (!body) return null;
+  try {
+    const o = JSON.parse(body);
+    return o && typeof o === "object" ? o : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function snippet(body) {
+  const s = String(body || "").replace(/\s+/g, " ").trim();
+  return s ? "｜返回：" + s.slice(0, 160) : "";
+}
+
+function retryAfterSec(headers) {
+  try {
+    const h = headers || {};
+    const ra = String(h["retry-after"] || h["Retry-After"] || "").trim();
+    if (/^\d+$/.test(ra)) return parseInt(ra, 10);
+  } catch (e) {}
+  return 0;
+}
+
+function randInt(min, max) {
+  min = Math.round(min || 0);
+  max = Math.round(max || 0);
+  if (max <= min) return min;
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function shouldNotify(allOk) {
+  const mode = String(CFG.notifyOn || "all");
+  if (mode === "success") return allOk;
+  if (mode === "fail") return !allOk;
+  return true;
+}
+
+function mergeCfg(base, override) {
+  const out = {};
+  for (const k in base) out[k] = base[k];
+  if (override && typeof override === "object") {
+    for (const k in override) {
+      if (override[k] !== undefined && override[k] !== null) out[k] = override[k];
+    }
+  }
+  return out;
+}
+
+if (typeof module !== "undefined" && module.exports) module.exports = { Env: Env };

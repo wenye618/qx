@@ -334,6 +334,20 @@ async function main() {
 
   $.log("账号数 " + accounts.length + "｜humanize=" + CFG.humanize + "｜api=" + CFG.api);
 
+  // ★ 先算冷却：若所有账号都在冷却期，直接退出，不必白等错峰与预热
+  const cdList = accounts.map(function (a) { return riskCooldownLeft(a); });
+  const allCooling = cdList.every(function (d) { return d > 0; });
+  if (allCooling) {
+    saveAccounts(accounts);
+    const lines2 = cdList.map(function (d, i) {
+      return "账号" + (i + 1) + " ⏸ 风控冷却中，还剩 " + d + " 天（到期自动恢复，无需操作）";
+    });
+    $.log(lines2.join("\n"));
+    $.msg(NAME + " 冷却中 ⏸", "全部 " + accounts.length + " 个账号处于风控冷却", lines2.join("\n"));
+    $.done();
+    return;
+  }
+
   if (CFG.jitterMaxSec > 0) {
     const d = randInt(0, CFG.jitterMaxSec);
     if (d > 3) {
@@ -343,6 +357,7 @@ async function main() {
   }
 
   const lines = [];
+  const briefs = [];
   let okCount = 0;
   let riskCount = 0;
   let skipped = 0;
@@ -355,14 +370,17 @@ async function main() {
     const cd = riskCooldownLeft(acc);
     if (cd > 0) {
       skipped++;
-      lines.push(tag + " ⏸ 风控冷却中，还剩 " + cd + " 天（到期自动恢复，无需操作）");
+      const t = tag + " ⏸ 风控冷却中，还剩 " + cd + " 天（到期自动恢复，无需操作）";
+      lines.push(t);
+      briefs.push(t);
       continue;
     }
 
     if (i > 0) await $.wait(randInt(CFG.gapMinMs, CFG.gapMaxMs));
     try {
       const r = await signOne(acc, i + 1);
-      lines.push(r.text);
+      lines.push(r.text);          // 完整详情只进通知
+      briefs.push(r.brief || r.text); // 日志只打一行摘要，避免长文案刷屏
       if (r.ok) okCount++;
       if (r.risk) {
         riskCount++;
@@ -377,13 +395,15 @@ async function main() {
         $.log("[续期] " + tag + " 收到服务器下发的新 userToken，已保存");
       }
     } catch (e) {
-      lines.push(tag + " ❌ 请求异常：" + String((e && e.message) || e));
+      const t = tag + " ❌ 请求异常：" + String((e && e.message) || e);
+      lines.push(t);
+      briefs.push(t);
       $.logErr(e);
     }
   }
 
   saveAccounts(accounts);
-  lines.forEach(function (l) { $.log(l); });
+  briefs.forEach(function (l) { $.log(l); });
 
   const done = okCount + skipped;
   const allOk = done === accounts.length;
@@ -406,7 +426,8 @@ async function signOne(acc, idx) {
   const res = await request(path, acc);
   const fresh = freshCookie(res.headers, acc.cookie);
   const data = parseJson(res.body);
-  const out = { ok: false, text: "", cookie: fresh || "" };
+  // text = 通知里的完整详情；brief = 日志里的一行摘要（避免长文案重复刷屏）
+  const out = { ok: false, text: "", brief: "", cookie: fresh || "" };
   const status = res.statusCode || 0;
 
   // ★ 关键：网关对未登录/过期会返回 HTTP 401，但 body 里 code 仍是 200
@@ -415,12 +436,14 @@ async function signOne(acc, idx) {
   if (status === 401 || status === 403 || isAuthError(data)) {
     out.text = tag + " 🔑 鉴权失败（HTTP " + status + " / " + describe(data) + "）" +
       "：userToken 已失效或被顶号，请重新在 App 打开签到页抓包";
+    out.brief = tag + " 🔑 鉴权失败（HTTP " + status + "）：userToken 失效";
     out.cookie = "";
     return out;
   }
 
   if (!data) {
     out.text = tag + " ❌ 返回非 JSON（HTTP " + status + "）：" + snippet(res.body);
+    out.brief = tag + " ❌ 返回非 JSON（HTTP " + status + "）";
     return out;
   }
 
@@ -431,27 +454,34 @@ async function signOne(acc, idx) {
 
   // 1) 成功
   if (code === 200 && status < 400) {
+    const extra = await statusText(acc);
     out.ok = true;
-    out.text = tag + " ✅ 签到成功" + (msg ? "（" + msg + "）" : "") + (await statusText(acc));
+    out.text = tag + " ✅ 签到成功" + (msg ? "（" + msg + "）" : "") + extra;
+    out.brief = out.text;
     return out;
   }
 
   // 2) 今日已签
   if (code === 5004 || /已签到|已经签到|重复签到|今日.*签/.test(msg)) {
+    const extra = await statusText(acc);
     out.ok = true;
-    out.text = tag + " ☕ 今日已签到" + (await statusText(acc));
+    out.text = tag + " ☕ 今日已签到" + extra;
+    out.brief = out.text;
     return out;
   }
 
   // 3) 风控：9000=需人机校验，9001/9002=账号被标记风险（实测 9002 最常见）
   //    注意 9002 的 content 里没有 riskResult，必须按 code 区间 + 文案双重识别
   if (isRiskCode(code) || risk || RISK_TEXT.test(msg)) {
-    const rc = risk && risk.resultCode ? risk.resultCode : "-";
-    const reason = risk && risk.reasonCode ? risk.reasonCode : "-";
+    const rc = risk && risk.resultCode ? risk.resultCode : "";
+    const reason = risk && risk.reasonCode ? risk.reasonCode : "";
+    const detail = risk ? "（" + rc + " / " + reason + "）" : "";
     out.risk = true;
     out.code = code;
-    out.text =
-      tag + " ⚠️ 触发风控（code=" + code + (risk ? " / " + rc + " / " + reason : "") + "）：" + (msg || "账号存在风险") + "\n" +
+    out.brief = tag + " ⚠️ 风控 code=" + code + detail + "：" + (msg || "账号存在风险") +
+      " → 已冷却 " + CFG.riskCooldownDays + " 天";
+    // 完整说明只进通知，日志里一行即可（同一段文案不重复输出两遍）
+    out.text = out.brief + "\n" +
       "   说明：服务端按账号维度标记风险，与 MITM/抓包无关（本次请求已正常鉴权并抵达业务层）。\n" +
       "   处置：① 该账号已自动进入 " + CFG.riskCooldownDays + " 天冷却，期间不再请求；\n" +
       "   ② 冷却期内用 App 手动签到养号；\n" +
@@ -463,6 +493,7 @@ async function signOne(acc, idx) {
   // 4) 其它
   out.text = tag + " ❌ 签到失败 code=" + code + "（" + describe(data) + "）：" +
     (msg || "未知状态") + snippet(res.body);
+  out.brief = tag + " ❌ 签到失败 code=" + code + "：" + (msg || "未知状态");
   return out;
 }
 

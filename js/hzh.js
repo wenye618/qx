@@ -82,7 +82,10 @@ const DEFAULT_CFG = {
   retryCodes: [429, 500, 502, 503, 504],
 
   notifyOn: "all", // all | success | fail
-  maxAccounts: 10
+  maxAccounts: 10,
+
+  // 命中风控后自动冷却的天数；0 = 不冷却（不推荐）
+  riskCooldownDays: 7
 };
 
 /* ============================ 精简 Env（仅保留 QX 必需） ============================ */
@@ -341,23 +344,40 @@ async function main() {
 
   const lines = [];
   let okCount = 0;
+  let riskCount = 0;
+  let skipped = 0;
 
   for (let i = 0; i < accounts.length; i++) {
     const acc = accounts[i];
+    const tag = "账号" + (i + 1);
+
+    // 风控冷却：命中风控后 N 天内不再请求，避免把临时标记打成长期封禁
+    const cd = riskCooldownLeft(acc);
+    if (cd > 0) {
+      skipped++;
+      lines.push(tag + " ⏸ 风控冷却中，还剩 " + cd + " 天（到期自动恢复，无需操作）");
+      continue;
+    }
+
     if (i > 0) await $.wait(randInt(CFG.gapMinMs, CFG.gapMaxMs));
     try {
       const r = await signOne(acc, i + 1);
       lines.push(r.text);
       if (r.ok) okCount++;
+      if (r.risk) {
+        riskCount++;
+        acc.riskAt = Date.now(); // 记录风控时间，进入冷却
+        acc.riskCode = r.code || "";
+      }
       if (r.cookie) {
         // 滑动续期：服务器下发了新令牌，同步 cookie 与 token 字段
         acc.cookie = r.cookie;
         acc.token = tokenOf(r.cookie) || acc.token;
         acc.updated = Date.now();
-        $.log("[续期] 账号" + (i + 1) + " 收到服务器下发的新 userToken，已保存");
+        $.log("[续期] " + tag + " 收到服务器下发的新 userToken，已保存");
       }
     } catch (e) {
-      lines.push("账号" + (i + 1) + " ❌ 请求异常：" + String((e && e.message) || e));
+      lines.push(tag + " ❌ 请求异常：" + String((e && e.message) || e));
       $.logErr(e);
     }
   }
@@ -365,13 +385,15 @@ async function main() {
   saveAccounts(accounts);
   lines.forEach(function (l) { $.log(l); });
 
-  const allOk = okCount === accounts.length;
+  const done = okCount + skipped;
+  const allOk = done === accounts.length;
   if (shouldNotify(allOk)) {
-    $.msg(
-      allOk ? NAME + " 成功 🎉" : NAME + " 需关注 ⚠️",
-      "成功 " + okCount + "/" + accounts.length,
-      lines.join("\n")
-    );
+    const sub = "成功 " + okCount + "/" + accounts.length +
+      (skipped ? "｜冷却跳过 " + skipped : "") +
+      (riskCount ? "｜风控 " + riskCount : "");
+    // 只有真正签到成功才算「成功」；纯冷却跳过不庆祝
+    const title = allOk && skipped === 0 ? NAME + " 成功 🎉" : NAME + " 需关注 ⚠️";
+    $.msg(title, sub, lines.join("\n"));
   }
   $.done();
 }
@@ -421,15 +443,20 @@ async function signOne(acc, idx) {
     return out;
   }
 
-  // 3) 风控（原版在这里误报为"状态未知"）
-  if (code === 9000 || risk) {
+  // 3) 风控：9000=需人机校验，9001/9002=账号被标记风险（实测 9002 最常见）
+  //    注意 9002 的 content 里没有 riskResult，必须按 code 区间 + 文案双重识别
+  if (isRiskCode(code) || risk || RISK_TEXT.test(msg)) {
     const rc = risk && risk.resultCode ? risk.resultCode : "-";
     const reason = risk && risk.reasonCode ? risk.reasonCode : "-";
+    out.risk = true;
+    out.code = code;
     out.text =
-      tag + " ⚠️ 触发风控（" + rc + " / " + reason + "）：" + (msg || "需人机校验") + "\n" +
-      "   处置：① 该账号停用脚本 1~2 周，用 App 手动签到养号；\n" +
-      "   ② 确认 appgw.huazhu.com 走 DIRECT 直连（经代理节点 = 机房 IP，必被风控）；\n" +
-      "   ③ 恢复后保持 humanize 开启、不要整点固定时间签。";
+      tag + " ⚠️ 触发风控（code=" + code + (risk ? " / " + rc + " / " + reason : "") + "）：" + (msg || "账号存在风险") + "\n" +
+      "   说明：服务端按账号维度标记风险，与 MITM/抓包无关（本次请求已正常鉴权并抵达业务层）。\n" +
+      "   处置：① 该账号已自动进入 " + CFG.riskCooldownDays + " 天冷却，期间不再请求；\n" +
+      "   ② 冷却期内用 App 手动签到养号；\n" +
+      "   ③ 确认 appgw.huazhu.com 走 DIRECT 直连（代理节点=机房 IP，权重最高的风控特征）；\n" +
+      "   ④ 恢复后保持 humanize 开启、勿整点固定时刻签。";
     return out;
   }
 
@@ -669,6 +696,29 @@ function parseJson(body) {
   } catch (e) {
     return null;
   }
+}
+
+// 风控码区间（实测）：
+//   9000 需人机校验（极验/腾讯 SaaS）
+//   9001 / 9002 账号被标记风险，业务层直接拒绝（content 内无 riskResult）
+function isRiskCode(code) {
+  const n = parseInt(code, 10);
+  return n === 9000 || n === 9001 || n === 9002;
+}
+
+const RISK_TEXT = /账号存在风险|存在风险|风险用户|暂时无法参与|需要二次校验|安全验证/i;
+
+// 风控冷却：命中后 riskCooldownDays 天内不再打接口
+function riskCooldownLeft(acc) {
+  const days = parseInt(CFG.riskCooldownDays, 10);
+  if (!(days > 0) || !acc || !acc.riskAt) return 0;
+  const elapsed = Date.now() - Number(acc.riskAt);
+  const leftMs = days * 86400000 - elapsed;
+  if (leftMs <= 0) {
+    acc.riskAt = 0; // 冷却结束，自动恢复
+    return 0;
+  }
+  return Math.ceil(leftMs / 86400000);
 }
 
 function snippet(body) {
